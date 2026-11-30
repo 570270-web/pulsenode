@@ -16,6 +16,10 @@ export const DROP_RESPONSE_HEADERS = new Set([
   'cross-origin-embedder-policy',
   'cross-origin-opener-policy',
   'cross-origin-resource-policy',
+  // Kept: the value is ours to state, not the target's. A site that sends
+  // `?0` would otherwise undo the isolation on our own document (see
+  // ORIGIN_AGENT_CLUSTER below).
+  'origin-agent-cluster',
   'permissions-policy',
   // Kept: the browser must send this page's full URL as Referer, because that is
   // how a page's own root-relative requests are attributed (src/root-fallback.js).
@@ -26,6 +30,23 @@ export const DROP_RESPONSE_HEADERS = new Set([
   'x-content-type-options',
   'x-frame-options',
 ]);
+
+/**
+ * The `Origin-Agent-Cluster: ?1` value this proxy puts on its own documents.
+ *
+ * A browser keys agent clusters by site (scheme + eTLD+1) by default, so a
+ * proxied site still shares one main thread with our portal and freezes it.
+ * This header asks for an origin-keyed cluster instead, which is the only way
+ * to break that default without a separate domain.
+ *
+ * It only means anything on a document response, and only in a secure context
+ * (https, or localhost), and the same origin has to send it on every document:
+ * the origin's first document decides for the browsing context group.
+ *
+ * Side effects, intended: `document.domain` can no longer be relaxed, and a
+ * `WebAssembly.Module`/`SharedArrayBuffer` cannot cross a same-site origin.
+ */
+export const ORIGIN_AGENT_CLUSTER = '?1';
 
 /**
  * True when an upstream header must be dropped.

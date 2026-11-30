@@ -2,7 +2,7 @@ import { applySetCookies, cookieHeaderFrom, readSession, readSiteCookie, session
 import { rewriteCss } from '../src/css.js';
 import { renderErrorPage, renderHome, renderSearch, renderSearchFailed } from '../src/pages.js';
 import { isNestedDocument, requestKind } from '../src/request-kind.js';
-import { isDroppedHeader } from '../src/response-headers.js';
+import { ORIGIN_AGENT_CLUSTER, isDroppedHeader } from '../src/response-headers.js';
 import { fallbackTarget, isDocumentRequest } from '../src/root-fallback.js';
 import { SERVICE_WORKER_PATHS, killSwitchWorker } from '../src/service-worker.js';
 import { challengeMessage, isChallengePage, redirectStatus, upstreamHeaders } from '../src/upstream.js';
@@ -17,10 +17,17 @@ import { searchWeb } from './search.js';
  * the Node server in src/.
  */
 
+// Every document this Worker serves goes through here — the portal, error pages
+// and every proxied document — so the origin states its isolation once, in one
+// place (see ORIGIN_AGENT_CLUSTER).
 const html = (body, status = 200) =>
   new Response(body, {
     status,
-    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'origin-agent-cluster': ORIGIN_AGENT_CLUSTER,
+    },
   });
 
 const fail = (status, message) => html(renderErrorPage(status, message), status);
