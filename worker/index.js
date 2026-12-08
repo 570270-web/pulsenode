@@ -2,12 +2,13 @@ import { applySetCookies, cookieHeaderFrom, readSession, readSiteCookie, session
 import { rewriteCss } from '../src/css.js';
 import { renderErrorPage, renderHome, renderSearch, renderSearchFailed } from '../src/pages.js';
 import { isNestedDocument, requestKind } from '../src/request-kind.js';
+import { hasPasswordForm, stripPasswordFields } from '../src/password-fields.js';
 import { ORIGIN_AGENT_CLUSTER, isDroppedHeader } from '../src/response-headers.js';
 import { fallbackTarget, isDocumentRequest } from '../src/root-fallback.js';
 import { SERVICE_WORKER_PATHS, killSwitchWorker } from '../src/service-worker.js';
 import { challengeMessage, isChallengePage, redirectStatus, upstreamHeaders } from '../src/upstream.js';
 import { SITE_PARAM, isBlockedUrl, normalizeInputUrl, proxyPathFor, resolveUrl, targetFromProxyPath } from '../src/url.js';
-import { rewriteHtml, rewriteHtmlResponse } from './html.js';
+import { rewriteHtml } from './html.js';
 import { loadJar, saveJar } from './jar.js';
 import { searchWeb } from './search.js';
 
@@ -124,19 +125,10 @@ async function proxy(request, requestUrl, env, explicitTarget) {
   const kind = upstreamType.toLowerCase();
 
   if (kind.includes('text/html') || kind.includes('application/xhtml')) {
-    // A document the browser is going to render needs no look at the body first:
-    // the bytes go from the site through HTMLRewriter to the browser while the
-    // document is still arriving. Everything below has to read the body, and
-    // stays buffered because of it — a bot wall is recognised by its text, and a
-    // script labelled text/html is passed on undecoded.
-    if (upstream.ok && upstream.body && requestType === 'page') {
-      const finalUrl = upstream.url || target;
-      return withSession(
-        html(rewriteHtmlResponse(upstream, finalUrl, { nested }).body, upstream.status),
-        isDocument ? new URL(finalUrl).origin : null,
-      );
-    }
-
+    // The body is read before anything is sent, because a password form has to
+    // be answered with a redirect, and a stream that has started cannot be taken
+    // back (src/password-fields.js). A bot wall is recognised by its text for the
+    // same reason, and a script labelled text/html is passed on undecoded.
     const raw = await textWithCharset(upstream);
 
     // Sites label more than HTML as text/html: JSON (naver's /nvhaproxy) and even
@@ -165,9 +157,13 @@ async function proxy(request, requestUrl, env, explicitTarget) {
     }
 
     if (isChallengePage(upstream.status, raw)) return withSession(fail(502, challengeMessage(target)));
+    const finalUrl = upstream.url || target;
+    // Another site's password form is not ours to serve (src/password-fields.js):
+    // the browser goes to the original page, where the form belongs.
+    if (hasPasswordForm(raw)) return withSession(Response.redirect(finalUrl, 302));
     return withSession(
-      html(await rewriteHtml(raw, upstream.url || target, { nested }), upstream.status),
-      isDocument ? new URL(upstream.url || target).origin : null,
+      html(await rewriteHtml(stripPasswordFields(raw), finalUrl, { nested }), upstream.status),
+      isDocument ? new URL(finalUrl).origin : null,
     );
   }
 

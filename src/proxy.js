@@ -1,6 +1,7 @@
 import { cookieHeaderFor, resolveSession, sessionCookie, siteCookie, storeCookies } from './cookies.js';
 import { renderErrorPage } from './pages.js';
 import { rewriteCss } from './css.js';
+import { hasPasswordForm, stripPasswordFields } from './password-fields.js';
 import { isNestedDocument, requestKind } from './request-kind.js';
 import { isDroppedHeader } from './response-headers.js';
 import { isDocumentRequest } from './root-fallback.js';
@@ -111,13 +112,19 @@ export async function handleProxy(req, res, explicitTarget) {
     }
 
     if (isChallengePage(upstream.status, raw)) return fail(res, 502, challengeMessage(target));
+    // Another site's password form is not ours to serve (src/password-fields.js):
+    // the browser goes to the original page, where the form belongs.
+    if (hasPasswordForm(raw)) return res.redirect(302, upstream.url || target);
     // Scripts in this document will call absolute paths; the cookie says where
     // they belong when a request arrives without a Referer.
     if (isDocument) {
       const site = siteCookie(new URL(upstream.url || target).origin, secure);
       res.setHeader('set-cookie', isNew ? [sessionCookie(sid, secure), site] : [site]);
     }
-    res.type('text/html; charset=utf-8').status(upstream.status).send(rewriteHtml(raw, upstream.url || target, { nested }));
+    res
+      .type('text/html; charset=utf-8')
+      .status(upstream.status)
+      .send(rewriteHtml(stripPasswordFields(raw), upstream.url || target, { nested }));
     return;
   }
 
