@@ -8,7 +8,7 @@ import { fallbackTarget, isDocumentRequest } from '../src/root-fallback.js';
 import { SERVICE_WORKER_PATHS, killSwitchWorker } from '../src/service-worker.js';
 import { challengeMessage, isChallengePage, redirectStatus, upstreamHeaders } from '../src/upstream.js';
 import { SITE_PARAM, isBlockedUrl, normalizeInputUrl, proxyPathFor, resolveUrl, targetFromProxyPath } from '../src/url.js';
-import { rewriteHtml } from './html.js';
+import { rewriteHtml, rewriteHtmlResponse } from './html.js';
 import { loadJar, saveJar } from './jar.js';
 import { searchWeb } from './search.js';
 
@@ -35,13 +35,82 @@ const fail = (status, message) => html(renderErrorPage(status, message), status)
 
 const goTo = (requestUrl, path) => Response.redirect(new URL(path, requestUrl).href, 302);
 
-async function textWithCharset(response) {
-  const buffer = await response.arrayBuffer();
-  const match = /charset\s*=\s*"?([\w-]+)/i.exec(response.headers.get('content-type') || '');
+/**
+ * Decode bytes as the site's charset, and as UTF-8 when it names one this
+ * runtime does not know.
+ */
+function decode(buffer, contentType) {
+  const match = /charset\s*=\s*"?([\w-]+)/i.exec(String(contentType || ''));
   try {
     return new TextDecoder((match?.[1] || 'utf-8').toLowerCase()).decode(buffer);
   } catch {
     return new TextDecoder('utf-8').decode(buffer);
+  }
+}
+
+async function textWithCharset(response) {
+  return decode(await response.arrayBuffer(), response.headers.get('content-type'));
+}
+
+function concat(chunks) {
+  const all = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.byteLength, 0));
+  let at = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return all;
+}
+
+/**
+ * How much of a document is read before it is sent. A page up to this size is
+ * read whole, so its markup can be checked first; a bigger one is streamed.
+ * Most login pages are far below it (github.com/login is about 45 KB).
+ */
+const BUFFER_LIMIT = 256 * 1024;
+
+/**
+ * Read the start of a document, up to `limit` bytes.
+ *
+ * A document that ends inside the limit comes back as `raw` text, so a password
+ * form can be answered with a redirect and a bot wall can be recognised. A
+ * bigger one comes back as `stream`: what was read, then the rest of the site's
+ * body, for the rewriter to pass on as it arrives. A `content-length` the site
+ * sends saves reading a document that is already known to be too big.
+ */
+async function readStart(response, limit) {
+  if (response.headers.get('content-length') && Number(response.headers.get('content-length')) > limit) {
+    return { stream: response.body };
+  }
+  if (!response.body) return { raw: '' };
+
+  const type = response.headers.get('content-type');
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return { raw: decode(concat(chunks), type) };
+    chunks.push(value);
+    size += value.byteLength;
+    if (size > limit) {
+      // Too big to hold: the bytes already read become the head of the stream.
+      return {
+        stream: new ReadableStream({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+          },
+          async pull(controller) {
+            const next = await reader.read();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+          },
+          cancel(reason) {
+            return reader.cancel(reason);
+          },
+        }),
+      };
+    }
   }
 }
 
@@ -125,17 +194,13 @@ async function proxy(request, requestUrl, env, explicitTarget) {
   const kind = upstreamType.toLowerCase();
 
   if (kind.includes('text/html') || kind.includes('application/xhtml')) {
-    // The body is read before anything is sent, because a password form has to
-    // be answered with a redirect, and a stream that has started cannot be taken
-    // back (src/password-fields.js). A bot wall is recognised by its text for the
-    // same reason, and a script labelled text/html is passed on undecoded.
-    const raw = await textWithCharset(upstream);
-
     // Sites label more than HTML as text/html: JSON (naver's /nvhaproxy) and even
     // JavaScript (naver's gnb template). What the browser asked for decides, not
     // the body: only a page gets the markup pass, and a script has to be sent as
-    // JavaScript or the browser refuses to run it.
+    // JavaScript or the browser refuses to run it. These are read whole: their
+    // content-type has to be replaced, and a stream cannot change a header.
     if (requestType === 'script') {
+      const raw = await textWithCharset(upstream);
       return withSession(
         new Response(raw, {
           status: upstream.status,
@@ -144,6 +209,7 @@ async function proxy(request, requestUrl, env, explicitTarget) {
       );
     }
     if (requestType !== 'page') {
+      const raw = await textWithCharset(upstream);
       const wantsJson = /application\/json/i.test(request.headers.get('accept') || '');
       return withSession(
         new Response(raw, {
@@ -156,15 +222,38 @@ async function proxy(request, requestUrl, env, explicitTarget) {
       );
     }
 
-    if (isChallengePage(upstream.status, raw)) return withSession(fail(502, challengeMessage(target)));
     const finalUrl = upstream.url || target;
-    // Another site's password form is not ours to serve (src/password-fields.js):
-    // the browser goes to the original page, where the form belongs.
+    const siteOrigin = isDocument ? new URL(finalUrl).origin : null;
+    // A page is read first only while it is small: a password form has to be
+    // answered with a redirect, and a stream that has started cannot be taken
+    // back (src/password-fields.js). A bigger page goes to the rewriter as it
+    // arrives, and the rewriter removes its password inputs on the way.
+    const { raw, stream } = await readStart(upstream, BUFFER_LIMIT);
+
+    if (stream) {
+      const source = new Response(stream, {
+        status: upstream.status,
+        headers: { 'content-type': upstreamType },
+      });
+      const rewritten = rewriteHtmlResponse(source, finalUrl, { nested, stripPasswords: true });
+      return withSession(
+        new Response(rewritten.body, {
+          status: upstream.status,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+            'origin-agent-cluster': ORIGIN_AGENT_CLUSTER,
+          },
+        }),
+        siteOrigin,
+      );
+    }
+
+    if (isChallengePage(upstream.status, raw)) return withSession(fail(502, challengeMessage(target)));
+    // Another site's password form is not ours to serve: the browser goes to the
+    // original page, where the form belongs.
     if (hasPasswordForm(raw)) return withSession(Response.redirect(finalUrl, 302));
-    return withSession(
-      html(await rewriteHtml(stripPasswordFields(raw), finalUrl, { nested }), upstream.status),
-      isDocument ? new URL(finalUrl).origin : null,
-    );
+    return withSession(html(await rewriteHtml(stripPasswordFields(raw), finalUrl, { nested }), upstream.status), siteOrigin);
   }
 
   if (kind.includes('text/css')) {

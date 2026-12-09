@@ -7,9 +7,12 @@
  * Node, worker/index.js on the Worker):
  *
  * 1. A page with a password form is not rendered here at all: the browser is
- *    sent to the original URL, where the form belongs to its own site.
- * 2. A password field that still reaches the rewriter (a form built by script,
- *    a frame) is removed, so our markup never shows one.
+ *    sent to the original URL, where the form belongs to its own site. On the
+ *    Worker this needs the page in hand, so it runs for a document up to
+ *    BUFFER_LIMIT bytes (worker/index.js); a bigger page is streamed.
+ * 2. A password field that still reaches the rewriter (a page too big to read
+ *    first, a form built by script, a frame) is removed, so our markup never
+ *    shows one.
  */
 
 /** `<input type=password>`, quoted or not; an unquoted value ends at space, `/` or `>`. */

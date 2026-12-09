@@ -56,8 +56,11 @@ function transcode(body, charset) {
  * so that relative URLs it builds at runtime (Unity reads `Build/x.data.br`
  * through the DOM) stay on the game's proxied directory, not on whatever path
  * the parent page gave the frame.
+ *
+ * `stripPasswords` makes the rewriter drop every password input it sees, for the
+ * documents that are too big to read before they are sent (worker/index.js).
  */
-function rewriterFor(finalUrl, { nested = false } = {}) {
+function rewriterFor(finalUrl, { nested = false, stripPasswords = false } = {}) {
   let base = finalUrl;
   const baseTag = nested ? proxyBasePath(finalUrl) : null;
 
@@ -137,6 +140,17 @@ function rewriterFor(finalUrl, { nested = false } = {}) {
       element(element) {
         const proxied = proxyTarget(element.getAttribute(attr), base);
         if (proxied) element.setAttribute(attr, proxied);
+      },
+    });
+  }
+
+  // A password field never reaches the browser (src/password-fields.js). The
+  // buffered path removes a whole form as text; this one removes the field
+  // itself, for a page too big to read first or a form a script builds.
+  if (stripPasswords) {
+    rewriter.on('input', {
+      element(element) {
+        if ((element.getAttribute('type') || '').trim().toLowerCase() === 'password') element.remove();
       },
     });
   }
