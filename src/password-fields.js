@@ -8,8 +8,9 @@
  *
  * 1. A page with a password form is not rendered here at all: the browser is
  *    sent to the original URL, where the form belongs to its own site. On the
- *    Worker this needs the page in hand, so it runs for a document up to
- *    BUFFER_LIMIT bytes (worker/index.js); a bigger page is streamed.
+ *    Worker this needs the page in hand: a document up to BUFFER_LIMIT bytes is
+ *    read whole, and a bigger one is checked on the part read before streaming
+ *    starts. A form that is not complete there is left to rule 2.
  * 2. A password field that still reaches the rewriter (a page too big to read
  *    first, a form built by script, a frame) is removed, so our markup never
  *    shows one.

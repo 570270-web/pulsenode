@@ -75,8 +75,10 @@ const BUFFER_LIMIT = 256 * 1024;
  * A document that ends inside the limit comes back as `raw` text, so a password
  * form can be answered with a redirect and a bot wall can be recognised. A
  * bigger one comes back as `stream`: what was read, then the rest of the site's
- * body, for the rewriter to pass on as it arrives. A `content-length` the site
- * sends saves reading a document that is already known to be too big.
+ * body, for the rewriter to pass on as it arrives, and as `head`: the same bytes
+ * as text, so a password form that is already in them can still be answered
+ * with a redirect. A `content-length` the site sends saves reading a document
+ * that is already known to be too big; that stream has no `head`.
  */
 async function readStart(response, limit) {
   if (response.headers.get('content-length') && Number(response.headers.get('content-length')) > limit) {
@@ -96,6 +98,7 @@ async function readStart(response, limit) {
     if (size > limit) {
       // Too big to hold: the bytes already read become the head of the stream.
       return {
+        head: decode(concat(chunks), type),
         stream: new ReadableStream({
           start(controller) {
             for (const chunk of chunks) controller.enqueue(chunk);
@@ -228,9 +231,15 @@ async function proxy(request, requestUrl, env, explicitTarget) {
     // answered with a redirect, and a stream that has started cannot be taken
     // back (src/password-fields.js). A bigger page goes to the rewriter as it
     // arrives, and the rewriter removes its password inputs on the way.
-    const { raw, stream } = await readStart(upstream, BUFFER_LIMIT);
+    const { raw, stream, head } = await readStart(upstream, BUFFER_LIMIT);
 
     if (stream) {
+      // A password form that is complete in the part read first is answered the
+      // same way as a small page; the rest never arrives.
+      if (head && hasPasswordForm(head)) {
+        await stream.cancel();
+        return withSession(Response.redirect(finalUrl, 302));
+      }
       const source = new Response(stream, {
         status: upstream.status,
         headers: { 'content-type': upstreamType },
